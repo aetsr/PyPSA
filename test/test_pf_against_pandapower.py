@@ -86,77 +86,76 @@ def test_pandapower_custom_case(
     sys.version_info < (3, 12), reason="Test requires Python 3.12 or higher"
 )
 @pytest.mark.skipif(PANDAS_3, reason="pandapower does not yet support pandas 3")
-def test_pandapower_opf_against_pypsa():
+@pytest.mark.parametrize(
+    ("x02", "s_nom02", "dispatch", "flows", "objective"),
+    [
+        # Equal reactances: f02 = (100 + p_cheap) / 3, so the 40 MW limit
+        # on line 0-2 caps the cheap generator at 20 MW.
+        (0.1, 40, [20, 80], [-20, 60, 40], 4200),
+        (0.1, 100, [100, 0], [100 / 3, 100 / 3, 200 / 3], 1000),
+        # Doubling x02 shifts flow to the indirect path: f02 = (100 +
+        # p_cheap) / 4, so the same limit now allows 60 MW of cheap power.
+        (0.2, 40, [60, 40], [20, 60, 40], 2600),
+    ],
+)
+def test_pandapower_dc_opf_against_pypsa(x02, s_nom02, dispatch, flows, objective):
     import pandapower as pp
 
-    # A lossless two-bus case makes pandapower's AC OPF directly comparable to
-    # PyPSA's linear OPF. The 60 MW line limit prevents the cheap generator
-    # from supplying the full 100 MW load.
+    # Three-bus triangle: cheap generator at bus 0, expensive at bus 1,
+    # 100 MW load at bus 2. The loop makes the flow split depend on KVL.
+    # Reactances are in p.u. on a 100 MVA base (12.1 ohm at 110 kV).
+    lines = [(0, 1, 0.1, 100), (1, 2, 0.1, 100), (0, 2, x02, s_nom02)]
+
     net = pp.create_empty_network(sn_mva=100)
-    bus0 = pp.create_bus(net, vn_kv=110, min_vm_pu=1, max_vm_pu=1)
-    bus1 = pp.create_bus(net, vn_kv=110, min_vm_pu=1, max_vm_pu=1)
+    buses = [pp.create_bus(net, vn_kv=110) for _ in range(3)]
     cheap = pp.create_gen(
-        net,
-        bus0,
-        p_mw=0,
-        vm_pu=1,
-        min_p_mw=0,
-        max_p_mw=100,
-        min_q_mvar=-100,
-        max_q_mvar=100,
-        slack=True,
+        net, buses[0], p_mw=0, vm_pu=1, min_p_mw=0, max_p_mw=100, slack=True
     )
-    expensive = pp.create_gen(
-        net,
-        bus1,
-        p_mw=0,
-        vm_pu=1,
-        min_p_mw=0,
-        max_p_mw=100,
-        min_q_mvar=-100,
-        max_q_mvar=100,
-    )
-    pp.create_load(net, bus1, p_mw=100, q_mvar=0)
-    pp.create_line_from_parameters(
-        net,
-        bus0,
-        bus1,
-        length_km=1,
-        r_ohm_per_km=0,
-        x_ohm_per_km=0.1,
-        c_nf_per_km=0,
-        max_i_ka=60 / (np.sqrt(3) * 110),
-        max_loading_percent=100,
-    )
+    expensive = pp.create_gen(net, buses[1], p_mw=0, vm_pu=1, min_p_mw=0, max_p_mw=100)
+    pp.create_load(net, buses[2], p_mw=100, q_mvar=0, controllable=False)
+    for bus0, bus1, x, s_nom in lines:
+        pp.create_line_from_parameters(
+            net,
+            buses[bus0],
+            buses[bus1],
+            length_km=1,
+            r_ohm_per_km=0,
+            x_ohm_per_km=x * 121,
+            c_nf_per_km=0,
+            max_i_ka=s_nom / (np.sqrt(3) * 110),
+            max_loading_percent=100,
+        )
     pp.create_poly_cost(net, cheap, "gen", cp1_eur_per_mw=10)
     pp.create_poly_cost(net, expensive, "gen", cp1_eur_per_mw=50)
 
-    pp.runopp(net, calculate_voltage_angles=True)
+    pp.rundcopp(net)
     assert net.OPF_converged
 
     n = pypsa.Network()
-    n.add("Bus", ["bus0", "bus1"], v_nom=110)
-    n.add(
-        "Generator",
-        "cheap",
-        bus="bus0",
-        p_nom=100,
-        marginal_cost=10,
-    )
-    n.add(
-        "Generator",
-        "expensive",
-        bus="bus1",
-        p_nom=100,
-        marginal_cost=50,
-    )
-    n.add("Load", "load", bus="bus1", p_set=100)
-    n.add("Line", "line", bus0="bus0", bus1="bus1", x=0.1, s_nom=60)
+    n.add("Bus", ["bus0", "bus1", "bus2"], v_nom=110)
+    n.add("Generator", "cheap", bus="bus0", p_nom=100, marginal_cost=10)
+    n.add("Generator", "expensive", bus="bus1", p_nom=100, marginal_cost=50)
+    n.add("Load", "load", bus="bus2", p_set=100)
+    for i, (bus0, bus1, x, s_nom) in enumerate(lines):
+        n.add(
+            "Line",
+            f"line{i}",
+            bus0=f"bus{bus0}",
+            bus1=f"bus{bus1}",
+            x=x * 121,
+            s_nom=s_nom,
+        )
 
     status, condition = n.optimize()
-    assert status == "ok"
-    assert condition == "optimal"
+    assert (status, condition) == ("ok", "optimal")
 
-    dispatch = n.c.generators.dynamic.p.loc[DEFAULT_TIMESTAMP]
-    equal(dispatch, net.res_gen.p_mw, decimal=4)
-    assert n.objective == pytest.approx(net.res_cost, rel=1e-6)
+    equal(n.c.generators.dynamic.p.loc[DEFAULT_TIMESTAMP], dispatch, decimal=4)
+    equal(net.res_gen.p_mw, dispatch, decimal=4)
+    equal(n.c.lines.dynamic.p0.loc[DEFAULT_TIMESTAMP], flows, decimal=4)
+    equal(net.res_line.p_from_mw, flows, decimal=4)
+    assert n.objective == pytest.approx(objective, rel=1e-6)
+    assert net.res_cost == pytest.approx(objective, rel=1e-6)
+
+    # Angles are only defined up to a constant; align both at bus 0.
+    angles = n.c.buses.dynamic.v_ang.loc[DEFAULT_TIMESTAMP] * 180 / np.pi
+    equal(angles - angles.iloc[0], net.res_bus.va_degree, decimal=4)
